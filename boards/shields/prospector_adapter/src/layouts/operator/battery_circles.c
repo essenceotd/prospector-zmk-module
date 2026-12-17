@@ -21,19 +21,32 @@ static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
 #define ARC_WIDTH_DISCONNECTED 2
 #define ARC_WIDTH_ANIM_DURATION 200
 #define ARC_VALUE_ANIM_DURATION 300
+#define CHARGING_PULSE_HALF_PERIOD 700
+
+/* Peripheral charge state needs ZMK with split charge status (zmkfirmware/zmk#3458).
+   Without it every peripheral reads as not charging and the widget looks as before. */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
+#define HAS_CHARGE_STATE 1
+#else
+#define HAS_CHARGE_STATE 0
+#endif
 
 static uint8_t peripheral_battery[PERIPHERAL_COUNT] = {0};
 static bool peripheral_connected[PERIPHERAL_COUNT] = {false};
+static bool peripheral_charging[PERIPHERAL_COUNT] = {false};
 
 static lv_style_t style_arc_ring_disconnected;
 static lv_style_t style_arc_ring_connected;
 static lv_style_t style_arc_ring_low;
+static lv_style_t style_arc_ring_charging;
 static lv_style_t style_arc_ind_disconnected;
 static lv_style_t style_arc_ind_connected;
 static lv_style_t style_arc_ind_low;
+static lv_style_t style_arc_ind_charging;
 static lv_style_t style_label_box_disconnected;
 static lv_style_t style_label_box_connected;
 static lv_style_t style_label_box_low;
+static lv_style_t style_label_box_charging;
 static lv_style_t style_label_disconnected;
 static lv_style_t style_label_connected;
 static lv_style_t style_battery_label_disconnected;
@@ -77,6 +90,15 @@ static void init_styles(void) {
 
     lv_style_init(&style_label_box_low);
     lv_style_set_bg_color(&style_label_box_low, lv_color_hex(DISPLAY_COLOR_BATTERY_LOW_FILL));
+
+    lv_style_init(&style_arc_ring_charging);
+    lv_style_set_arc_color(&style_arc_ring_charging, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_RING));
+
+    lv_style_init(&style_arc_ind_charging);
+    lv_style_set_arc_color(&style_arc_ind_charging, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_FILL));
+
+    lv_style_init(&style_label_box_charging);
+    lv_style_set_bg_color(&style_label_box_charging, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_FILL));
 
     lv_style_init(&style_label_disconnected);
     lv_style_set_text_color(&style_label_disconnected, lv_color_hex(DISPLAY_COLOR_BATTERY_DISCONNECTED_LABEL));
@@ -168,9 +190,38 @@ static void animate_arc_value(lv_obj_t *arc, int32_t target_value) {
     lv_anim_start(&anim);
 }
 
+static void charging_pulse_anim_cb(void *var, int32_t value) {
+    lv_obj_set_style_arc_opa((lv_obj_t *)var, value, LV_PART_INDICATOR);
+}
+
+/* Slowly pulse the arc's fill while that peripheral is charging. */
+static void set_charging_pulse(lv_obj_t *arc, bool on) {
+    bool running = lv_anim_get(arc, charging_pulse_anim_cb) != NULL;
+    if (on == running) {
+        return;
+    }
+    if (!on) {
+        lv_anim_delete(arc, charging_pulse_anim_cb);
+        lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_INDICATOR);
+        return;
+    }
+
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, arc);
+    lv_anim_set_values(&anim, LV_OPA_COVER, LV_OPA_40);
+    lv_anim_set_time(&anim, CHARGING_PULSE_HALF_PERIOD);
+    lv_anim_set_playback_time(&anim, CHARGING_PULSE_HALF_PERIOD);
+    lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_exec_cb(&anim, charging_pulse_anim_cb);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+    lv_anim_start(&anim);
+}
+
 struct battery_update_state {
     uint8_t source;
     uint8_t level;
+    bool charging;
 };
 
 struct connection_update_state {
@@ -185,7 +236,8 @@ static void update_peripheral_display(uint8_t source) {
 
     bool connected = peripheral_connected[source];
     uint8_t level = peripheral_battery[source];
-    bool low_battery = connected && level > 0 && level <= LOW_BATTERY_THRESHOLD;
+    bool charging = connected && peripheral_charging[source];
+    bool low_battery = !charging && connected && level > 0 && level <= LOW_BATTERY_THRESHOLD;
 
     lv_obj_t *arc = peripheral_arcs[source];
     lv_obj_t *bar = peripheral_bars[source];
@@ -193,11 +245,14 @@ static void update_peripheral_display(uint8_t source) {
     lv_obj_t *label = peripheral_labels[source];
     lv_obj_t *battery_label = peripheral_battery_labels[source];
 
-    lv_style_t *ring_style = low_battery ? &style_arc_ring_low :
+    lv_style_t *ring_style = charging ? &style_arc_ring_charging :
+                             low_battery ? &style_arc_ring_low :
                              (connected ? &style_arc_ring_connected : &style_arc_ring_disconnected);
-    lv_style_t *ind_style = low_battery ? &style_arc_ind_low :
+    lv_style_t *ind_style = charging ? &style_arc_ind_charging :
+                            low_battery ? &style_arc_ind_low :
                             (connected ? &style_arc_ind_connected : &style_arc_ind_disconnected);
-    lv_style_t *box_style = low_battery ? &style_label_box_low :
+    lv_style_t *box_style = charging ? &style_label_box_charging :
+                            low_battery ? &style_label_box_low :
                             (connected ? &style_label_box_connected : &style_label_box_disconnected);
     lv_style_t *label_style = connected ? &style_label_connected : &style_label_disconnected;
     lv_style_t *battery_style = connected ? &style_battery_label_connected : &style_battery_label_disconnected;
@@ -206,17 +261,23 @@ static void update_peripheral_display(uint8_t source) {
         lv_obj_remove_style(arc, &style_arc_ring_disconnected, LV_PART_MAIN);
         lv_obj_remove_style(arc, &style_arc_ring_connected, LV_PART_MAIN);
         lv_obj_remove_style(arc, &style_arc_ring_low, LV_PART_MAIN);
+        lv_obj_remove_style(arc, &style_arc_ring_charging, LV_PART_MAIN);
         lv_obj_remove_style(arc, &style_arc_ind_disconnected, LV_PART_INDICATOR);
         lv_obj_remove_style(arc, &style_arc_ind_connected, LV_PART_INDICATOR);
         lv_obj_remove_style(arc, &style_arc_ind_low, LV_PART_INDICATOR);
+        lv_obj_remove_style(arc, &style_arc_ind_charging, LV_PART_INDICATOR);
         lv_obj_add_style(arc, ring_style, LV_PART_MAIN);
         lv_obj_add_style(arc, ind_style, LV_PART_INDICATOR);
         animate_arc_width(arc, connected ? ARC_WIDTH_CONNECTED : ARC_WIDTH_DISCONNECTED);
         animate_arc_value(arc, connected ? level : 0);
+        set_charging_pulse(arc, charging);
     }
 
     if (bar) {
-        if (low_battery) {
+        if (charging) {
+            lv_obj_set_style_bg_color(bar, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_RING), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_FILL), LV_PART_INDICATOR);
+        } else if (low_battery) {
             lv_obj_set_style_bg_color(bar, lv_color_hex(DISPLAY_COLOR_BATTERY_LOW_RING), LV_PART_MAIN);
             lv_obj_set_style_bg_color(bar, lv_color_hex(DISPLAY_COLOR_BATTERY_LOW_FILL), LV_PART_INDICATOR);
         } else if (connected) {
@@ -233,6 +294,7 @@ static void update_peripheral_display(uint8_t source) {
         lv_obj_remove_style(label_box, &style_label_box_disconnected, LV_PART_MAIN);
         lv_obj_remove_style(label_box, &style_label_box_connected, LV_PART_MAIN);
         lv_obj_remove_style(label_box, &style_label_box_low, LV_PART_MAIN);
+        lv_obj_remove_style(label_box, &style_label_box_charging, LV_PART_MAIN);
         lv_obj_add_style(label_box, box_style, LV_PART_MAIN);
     }
 
@@ -281,11 +343,12 @@ static void update_peripheral_display(uint8_t source) {
     }
 }
 
-static void set_battery_level(uint8_t source, uint8_t level) {
+static void set_battery_level(uint8_t source, uint8_t level, bool charging) {
     if (source >= PERIPHERAL_COUNT) {
         return;
     }
     peripheral_battery[source] = level;
+    peripheral_charging[source] = charging;
     update_peripheral_display(source);
 }
 
@@ -294,6 +357,9 @@ static void set_connection_status(uint8_t source, bool connected) {
         return;
     }
     peripheral_connected[source] = connected;
+    if (!connected) {
+        peripheral_charging[source] = false;
+    }
     update_peripheral_display(source);
 }
 
@@ -301,25 +367,30 @@ void battery_circles_battery_update_cb(struct battery_update_state state) {
     struct zmk_widget_battery_circles *widget;
     SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) {
         if (widget->initialized) {
-            set_battery_level(state.source, state.level);
+            set_battery_level(state.source, state.level, state.charging);
         }
     }
 }
 
 static struct battery_update_state battery_circles_get_battery_state(const zmk_event_t *eh) {
     if (eh == NULL) {
-        return (struct battery_update_state){.source = 0, .level = 0};
+        return (struct battery_update_state){.source = 0, .level = 0, .charging = false};
     }
 
     const struct zmk_peripheral_battery_state_changed *bat_ev =
         as_zmk_peripheral_battery_state_changed(eh);
     if (bat_ev == NULL) {
-        return (struct battery_update_state){.source = 0, .level = 0};
+        return (struct battery_update_state){.source = 0, .level = 0, .charging = false};
     }
 
     return (struct battery_update_state){
         .source = bat_ev->source,
         .level = bat_ev->state_of_charge,
+#if HAS_CHARGE_STATE
+        .charging = bat_ev->charge_state == ZMK_BATTERY_CHARGE_STATE_CHARGING,
+#else
+        .charging = false,
+#endif
     };
 }
 
