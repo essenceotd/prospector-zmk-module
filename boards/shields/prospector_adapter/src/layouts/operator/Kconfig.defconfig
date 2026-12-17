@@ -13,4 +13,8 @@ config ZMK_WPM
 config LV_Z_MEM_POOL_SIZE
     default 20000
 
+# Charging bolt (LV_SYMBOL_CHARGE) drawn inside a charging peripheral's battery ring.
+config LV_FONT_MONTSERRAT_28
+    default y
+
 endif

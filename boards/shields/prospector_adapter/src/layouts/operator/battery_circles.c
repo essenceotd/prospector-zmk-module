@@ -58,6 +58,19 @@ static lv_obj_t *peripheral_bars[PERIPHERAL_COUNT];
 static lv_obj_t *peripheral_label_boxes[PERIPHERAL_COUNT];
 static lv_obj_t *peripheral_labels[PERIPHERAL_COUNT];
 static lv_obj_t *peripheral_battery_labels[PERIPHERAL_COUNT];
+static lv_obj_t *peripheral_charge_icons[PERIPHERAL_COUNT];
+
+/* Bolt shown inside a charging peripheral's ring, nudged down-right so it clears
+   the label box that sits in the ring's open top-left quadrant. */
+static lv_obj_t *create_charge_icon(lv_obj_t *arc, lv_coord_t x_ofs, lv_coord_t y_ofs) {
+    lv_obj_t *icon = lv_label_create(arc);
+    lv_label_set_text(icon, LV_SYMBOL_CHARGE);
+    lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, LV_PART_MAIN);
+    lv_obj_set_style_text_color(icon, lv_color_hex(DISPLAY_COLOR_BATTERY_CHARGING_FILL), LV_PART_MAIN);
+    lv_obj_align(icon, LV_ALIGN_CENTER, x_ofs, y_ofs);
+    lv_obj_add_flag(icon, LV_OBJ_FLAG_HIDDEN);
+    return icon;
+}
 
 static void init_styles(void) {
     if (styles_initialized) {
@@ -244,6 +257,15 @@ static void update_peripheral_display(uint8_t source) {
     lv_obj_t *label_box = peripheral_label_boxes[source];
     lv_obj_t *label = peripheral_labels[source];
     lv_obj_t *battery_label = peripheral_battery_labels[source];
+    lv_obj_t *charge_icon = peripheral_charge_icons[source];
+
+    if (charge_icon) {
+        if (charging) {
+            lv_obj_clear_flag(charge_icon, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(charge_icon, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     lv_style_t *ring_style = charging ? &style_arc_ring_charging :
                              low_battery ? &style_arc_ring_low :
@@ -455,6 +477,7 @@ int zmk_widget_battery_circles_init(struct zmk_widget_battery_circles *widget, l
         lv_obj_add_style(arc, &style_arc_ind_disconnected, LV_PART_INDICATOR);
         lv_obj_remove_style(arc, NULL, LV_PART_KNOB);
         lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+        peripheral_charge_icons[0] = create_charge_icon(arc, 0, 0);
 
         lv_obj_t *label_box = lv_obj_create(widget->obj);
         peripheral_label_boxes[0] = label_box;
@@ -520,6 +543,8 @@ int zmk_widget_battery_circles_init(struct zmk_widget_battery_circles *widget, l
             lv_obj_set_style_text_letter_space(label, -1, LV_PART_MAIN);
             lv_obj_add_style(label, &style_label_disconnected, LV_PART_MAIN);
             lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+
+            peripheral_charge_icons[i] = create_charge_icon(arc, 5, 5);
         }
 
     } else {
